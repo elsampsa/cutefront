@@ -140,6 +140,12 @@ class BrowserController:
                 result = await self._cmd_fill(args)
             elif command == "WAIT":
                 result = await self._cmd_wait(args)
+            elif command == "EVAL":
+                result = await self._cmd_eval(args)
+            elif command == "TEXT":
+                result = await self._cmd_text(args)
+            elif command == "DRAG":
+                result = await self._cmd_drag(args)
             else:
                 result = self._response("error", command, error=f"Unknown command: {command}")
 
@@ -283,6 +289,64 @@ class BrowserController:
                                 error=f"Invalid wait time: {seconds}")
 
 
+    async def _cmd_eval(self, js: str):
+        """Evaluate a javascript expression (or a function, which is called) in the page."""
+        if not js:
+            return self._response("error", "EVAL", error="Usage: EVAL <javascript expression>")
+        try:
+            result = await self.page.evaluate(js)
+        except Exception as e:
+            return self._response("error", "EVAL", error=f"Failed to evaluate: {str(e)}")
+        return self._response("success", "EVAL", {"result": result})
+
+    async def _find(self, selector: str):
+        """An element by id, auto-generated id (auto-id-..) or css selector, or None."""
+        if selector.startswith('auto-id-'):
+            return await self.page.query_selector(f'[data-auto-id="{selector}"]')
+        if selector.replace('-', '').replace('_', '').isalnum():  # a plain id
+            element = await self.page.query_selector(f'#{selector}')
+            if element:
+                return element
+            element = await self.page.query_selector(f'[data-auto-id="{selector}"]')
+            if element:
+                return element
+        return await self.page.query_selector(selector)
+
+    async def _cmd_text(self, selector: str):
+        """The visible text and bounding box of an element (any element, not just interactive ones)."""
+        if not selector:
+            return self._response("error", "TEXT", error="Usage: TEXT <id or css selector>")
+        try:
+            element = await self._find(selector)
+        except Exception as e:
+            return self._response("error", "TEXT", error=f"Invalid selector '{selector}': {str(e)}")
+        if element is None:
+            return self._response("error", "TEXT", error=f"No element matches '{selector}'")
+        return self._response("success", "TEXT", {
+            "selector": selector,
+            "text": await element.inner_text(),
+            "visible": await element.is_visible(),
+            "bbox": await element.bounding_box()
+        })
+
+    async def _cmd_drag(self, args: str):
+        """Press the mouse at (x1, y1), move to (x2, y2), release: e.g. select text, move a slider."""
+        try:
+            x1, y1, x2, y2 = (float(v) for v in args.split())
+        except ValueError:
+            return self._response("error", "DRAG", error="Usage: DRAG <x1> <y1> <x2> <y2> (page pixels)")
+        await self.page.mouse.move(x1, y1)
+        await self.page.mouse.down()
+        await self.page.mouse.move(x2, y2, steps=10)
+        await self.page.mouse.up()
+        selection = await self.page.evaluate("window.getSelection().toString()")
+        return self._response("success", "DRAG", {
+            "from": [x1, y1],
+            "to": [x2, y2],
+            "selection": selection
+        })
+
+
 HELP_TEXT = """
 Browser Automation Tool - Control Playwright browser via stdin/stdout
 
@@ -293,6 +357,11 @@ COMMANDS:
   CLICK <id>              Click element by ID or selector
   FILL <id> <text>        Fill input field with text
   WAIT <seconds>          Wait for specified time (supports decimals)
+  TEXT <id|selector>      Visible text, visibility and bbox of any element (css selectors ok: ".popover-body")
+  DRAG <x1> <y1> <x2> <y2>  Mouse down at (x1, y1), move, release (select text, ...): returns the selected text
+  EVAL <javascript>       Evaluate an expression in the page, returns its (JSON) value; a function is called:
+                          EVAL document.querySelectorAll(".popover").length
+                          EVAL () => { const t = document.title; return t.toUpperCase(); }
   QUIT                    Close browser and exit
 
 COMMUNICATION:
@@ -308,6 +377,8 @@ EXAMPLES:
   echo "GOTO example.com" | cute-browser
   echo "GOTO file:///tmp/page.html\\nGET_ELEMENTS\\nQUIT" | cute-browser --local
   echo "GOTO example.com\\nSCREENSHOT\\nQUIT" | cute-browser --device "iPhone 13"
+  # does a popover stay open while its text is selected?  TEXT gives the bbox, DRAG selects, EVAL checks
+  printf "GOTO file:///tmp/page.html\\nCLICK help\\nTEXT .popover-body\\nDRAG 600 200 900 260\\nEVAL document.querySelectorAll('.popover').length\\nQUIT\\n" | cute-browser --local
 
 SCREENSHOTS:
   Saved to /tmp/screenshots/ by default
